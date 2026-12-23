@@ -2,6 +2,7 @@ const ai = require('../config/gemini');
 const { Type } = require('@google/genai');
 const axios = require('axios');
 const groqConfig = require('../config/groq');
+const pdfParse = require('pdf-parse');
 const { scoreSectionCompleteness } = require('../utils/parseabilityChecker');
 const { BASE_QUESTION_COUNT, MAX_WEAK_AREA_QUESTIONS, usesWeakAreas, spreadByCategory } = require('./interviewRules');
 const {
@@ -78,16 +79,26 @@ const toJsonSchema = (node) => {
 // Groq has no native equivalent to Gemini's responseSchema, so the schema is
 // serialized into the prompt and enforced via json_object mode + the same
 // self-repair retry used for Gemini.
-const callGroq = async ({ prompt, systemInstruction, schema, temperature }) => {
-    const schemaInstruction = `Respond with ONLY a single valid JSON object — no markdown fences, no explanation — matching this JSON Schema exactly:\n${JSON.stringify(toJsonSchema(schema))}`;
+// `userContent` (an OpenAI-style content array) replaces `prompt` for
+// multimodal requests, and `model` overrides the default text model.
+//
+// Groq's json_object mode only allows an object at the top level, so an
+// array schema is wrapped as { items: [...] } for the request and unwrapped
+// from the reply, keeping the return shape identical to Gemini's.
+const callGroq = async ({ prompt, userContent, systemInstruction, schema, temperature, model }) => {
+    const isArraySchema = String(schema?.type).toUpperCase() === 'ARRAY';
+    const requestSchema = isArraySchema
+        ? { type: 'OBJECT', properties: { items: schema }, required: ['items'] }
+        : schema;
+    const schemaInstruction = `Respond with ONLY a single valid JSON object — no markdown fences, no explanation — matching this JSON Schema exactly:\n${JSON.stringify(toJsonSchema(requestSchema))}`;
 
     const response = await axios.post(
         `${groqConfig.baseURL}/chat/completions`,
         {
-            model: groqConfig.model,
+            model: model || groqConfig.model,
             messages: [
                 { role: 'system', content: `${systemInstruction}\n\n${schemaInstruction}` },
-                { role: 'user', content: prompt }
+                { role: 'user', content: userContent || prompt }
             ],
             temperature,
             response_format: { type: 'json_object' }
@@ -95,7 +106,19 @@ const callGroq = async ({ prompt, systemInstruction, schema, temperature }) => {
         { headers: { Authorization: `Bearer ${groqConfig.apiKey}` } }
     );
 
-    return response.data.choices[0].message.content;
+    const content = response.data.choices[0].message.content;
+    return isArraySchema ? unwrapItems(content) : content;
+};
+
+// Returns the `items` array of a wrapped reply as JSON text. Anything that
+// doesn't parse is returned unchanged so the caller's repair retry handles it.
+const unwrapItems = (content) => {
+    try {
+        const parsed = JSON.parse(stripJsonBlock(content));
+        return Array.isArray(parsed?.items) ? JSON.stringify(parsed.items) : content;
+    } catch {
+        return content;
+    }
 };
 
 // Enforces JSON output against `schema` via Gemini's native structured-output
@@ -362,6 +385,47 @@ const sendMessageWithRetry = async (chat, message, attempt = 0) => {
     }
 };
 
+// Converts the stored conversation ({ role: 'user' | 'model', text }) into
+// OpenAI-style chat messages for Groq. Gemini calls the assistant 'model';
+// Groq's OpenAI-compatible API calls it 'assistant'.
+const toGroqChatMessages = ({ systemInstruction, history = [], message }) => [
+    { role: 'system', content: systemInstruction },
+    ...history.map(({ role, text }) => ({ role: role === 'model' ? 'assistant' : 'user', content: text })),
+    { role: 'user', content: message }
+];
+
+// Plain-text multi-turn call to Groq, the chat counterpart of callGroq.
+const callGroqChat = async ({ systemInstruction, history, message, temperature }) => {
+    const response = await axios.post(
+        `${groqConfig.baseURL}/chat/completions`,
+        {
+            model: groqConfig.model,
+            messages: toGroqChatMessages({ systemInstruction, history, message }),
+            temperature
+        },
+        { headers: { Authorization: `Bearer ${groqConfig.apiKey}` } }
+    );
+
+    return response.data.choices[0].message.content;
+};
+
+// One chat turn: Gemini first, Groq (if configured) when Gemini fails for any
+// reason, the same policy generateStructuredJSON applies to one-shot calls.
+const sendChatTurn = async ({ systemInstruction, temperature, history, message }) => {
+    try {
+        const chat = createChatSession({
+            systemInstruction,
+            temperature,
+            history: history.map(({ role, text }) => ({ role, parts: [{ text }] }))
+        });
+        return await sendMessageWithRetry(chat, message);
+    } catch (geminiError) {
+        if (!isGroqConfigured()) throw geminiError;
+        console.warn('Gemini chat failed, falling back to Groq:', geminiError.message);
+        return callGroqChat({ systemInstruction, history, message, temperature });
+    }
+};
+
 // ---- Project Interrogator ----
 
 const PROJECT_EXTRACTION_SYSTEM_INSTRUCTION = `You extract distinct projects mentioned in a resume. Only use information explicitly present in the text — never invent or embellish details.`;
@@ -434,13 +498,10 @@ Begin the interview now.`;
 // ready-made question for the current topic is appended, so the interview
 // can never stall or end early.
 const generatePanelistReply = async ({ history, message, questionsAsked }) => {
-    const seededHistory = history.map(({ role, text }) => ({ role, parts: [{ text }] }));
     const systemInstruction = buildInterrogationSystemInstruction(questionsAsked);
 
-    const ask = async (instruction) => {
-        const chat = createChatSession({ systemInstruction: instruction, temperature: 0.6, history: seededHistory });
-        return stripLeakedNotes(await sendMessageWithRetry(chat, message));
-    };
+    const ask = async (instruction) =>
+        stripLeakedNotes(await sendChatTurn({ systemInstruction: instruction, temperature: 0.6, history, message }));
 
     const reply = await ask(systemInstruction);
     if (isUsableReply(reply, questionsAsked)) return reply;
@@ -614,17 +675,60 @@ const CERTIFICATION_SCHEMA = {
     required: ['name', 'issuer', 'date', 'displayText']
 };
 
-const extractCertificationInfo = async (base64Data, mimeType) => {
-    const parts = [
-        { inlineData: { data: base64Data, mimeType } },
-        { text: 'Extract the certification name, issuing organization, and date from this document, and produce a single clean resume-ready line.' }
-    ];
-    return generateStructuredJSONFromParts({
-        parts,
+const CERTIFICATION_EXTRACTION_PROMPT = 'Extract the certification name, issuing organization, and date from this document, and produce a single clean resume-ready line.';
+
+// Groq fallback for certificate extraction. A PDF goes to the text model as
+// its extracted text; an image goes to Groq's vision model as a data URL.
+// A scanned PDF with no text layer can't be read this way, so Gemini's
+// original error is surfaced instead.
+const extractCertificationWithGroq = async (base64Data, mimeType, geminiError) => {
+    const groqArgs = {
         systemInstruction: CERTIFICATION_EXTRACTION_SYSTEM_INSTRUCTION,
         schema: CERTIFICATION_SCHEMA,
         temperature: 0.1
-    });
+    };
+
+    let request;
+    if (mimeType === 'application/pdf') {
+        const { text } = await pdfParse(Buffer.from(base64Data, 'base64'));
+        if (!text.trim()) throw geminiError;
+        request = { prompt: `${CERTIFICATION_EXTRACTION_PROMPT}\n\nDocument text:\n${text}` };
+    } else {
+        request = {
+            model: groqConfig.visionModel,
+            userContent: [
+                { type: 'text', text: CERTIFICATION_EXTRACTION_PROMPT },
+                { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64Data}` } }
+            ]
+        };
+    }
+
+    const rawText = await callGroq({ ...groqArgs, ...request });
+    try {
+        return JSON.parse(stripJsonBlock(rawText));
+    } catch (parseError) {
+        const repairPrompt = `The following output was supposed to be valid JSON matching the required schema but failed to parse (${parseError.message}). Return ONLY the corrected, valid JSON — no explanation, no markdown fences:\n\n${rawText}`;
+        return JSON.parse(stripJsonBlock(await callGroq({ ...groqArgs, prompt: repairPrompt })));
+    }
+};
+
+const extractCertificationInfo = async (base64Data, mimeType) => {
+    const parts = [
+        { inlineData: { data: base64Data, mimeType } },
+        { text: CERTIFICATION_EXTRACTION_PROMPT }
+    ];
+    try {
+        return await generateStructuredJSONFromParts({
+            parts,
+            systemInstruction: CERTIFICATION_EXTRACTION_SYSTEM_INSTRUCTION,
+            schema: CERTIFICATION_SCHEMA,
+            temperature: 0.1
+        });
+    } catch (geminiError) {
+        if (!isGroqConfigured()) throw geminiError;
+        console.warn('Gemini certificate extraction failed, falling back to Groq:', geminiError.message);
+        return extractCertificationWithGroq(base64Data, mimeType, geminiError);
+    }
 };
 
 // ---- Mock Interview Simulator ----
@@ -784,5 +888,6 @@ module.exports = {
     generateInterviewQuestions,
     scoreAnswer,
     summarizeInterviewSession,
-    generateReadinessNarrative
+    generateReadinessNarrative,
+    toGroqChatMessages
 };

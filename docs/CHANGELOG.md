@@ -219,3 +219,17 @@ The user reported the Analysis feature scoring the same resume differently on co
 - `npm test` now runs 24 offline unit tests (10 new for the mock interview rules).
 - `npm run test:mock-interview-live` (`scripts/simulateMockInterview.js`) generates all three round types, then plays a full Technical round where a simulated fresher gives good, vague and "I don't know" answers, scores each, applies the follow-up rule exactly as the controller does, and summarizes. About 20-25 Gemini requests per run. Final run: PASS, with good answers averaging 87, vague 60 and "I don't know" 15, and no concept running longer than 2 questions.
 - Known minor behavior: the generator can still write two questions on the same weak feature (they are now separated and asked from different angles), and Behavioral questions may assume teammates on a solo project.
+
+## Phase 22 — Groq Fallback: Retired Models, Array Outputs, Last Two Gemini-Only Features
+
+**Trigger:** a review of the "automatic Groq fallback" claim found three problems. `GROQ_API_KEY` had never been set, so the fallback had never actually run. Once it was set, a forced Gemini failure showed the configured Groq model (`llama-3.3-70b-versatile`) had been retired, so every fallback call returned 404. And two paths never had a fallback at all: the Project Interrogator chat (`ai.chats.create`) and certificate extraction (`generateStructuredJSONFromParts`, multimodal).
+
+**Delivered:**
+- Default Groq text model changed to `openai/gpt-oss-120b` (still overridable with `GROQ_MODEL`).
+- Array-schema fix: Groq's `json_object` mode only allows a top-level object, so features whose schema is a list (e.g. `extractProjects`) got a single object back. `callGroq` now wraps array schemas as `{ items: [...] }` and unwraps the reply, so the return shape matches Gemini's.
+- `sendChatTurn` wraps each Interrogator turn: Gemini chat first, then Groq chat completions with the same system instruction and history. `toGroqChatMessages` maps Gemini's `model` role to OpenAI-style `assistant`.
+- Certificate extraction falls back to Groq: PDFs go to the text model as `pdf-parse` text; images go to `GROQ_VISION_MODEL` (default `qwen/qwen3.8-27b`) as a data URL. A scanned PDF with no text layer still surfaces Gemini's original error.
+
+**Testing:**
+- `npm test`: 26 offline unit tests pass (2 new for the role mapping).
+- Live, with `GEMINI_API_KEY` deliberately invalid so every call falls back: Interrogator kickoff, `extractProjects` (returns a 2-item array), `analyzeResume`, `matchJob`, certificate from a text PDF and certificate from a PNG all returned correct results from Groq.

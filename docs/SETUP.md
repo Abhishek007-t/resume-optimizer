@@ -38,6 +38,8 @@ GEMINI_API_KEY=<from Google AI Studio>
 
 GROQ_API_KEY=<from console.groq.com — optional, leave blank to disable the fallback>
 
+GROQ_VISION_MODEL=<optional — Groq image model for the certificate-upload fallback; defaults to qwen/qwen3.8-27b>
+
 EMAIL_USER=<your Gmail address — optional, leave blank to disable password-reset emails (link is logged to console instead)>
 
 EMAIL_APP_PASSWORD=<16-character Gmail App Password, no spaces — see gotcha below>
