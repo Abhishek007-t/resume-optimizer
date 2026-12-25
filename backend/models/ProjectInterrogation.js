@@ -53,6 +53,25 @@ const projectInterrogationSchema = new mongoose.Schema(
       default: [],
     },
 
+    // Practice round on this project: 1 for the first session, 2 for the
+    // next, and so on. Each round covers different topics (topicIndexes,
+    // positions in TOPIC_POOL in services/interrogationGuide.js) and is told
+    // the questions from earlier rounds so it doesn't repeat them.
+    round: {
+      type: Number,
+      default: 1,
+    },
+
+    topicIndexes: {
+      type: [Number],
+      default: undefined,
+    },
+
+    previousQuestions: {
+      type: [String],
+      default: [],
+    },
+
     status: {
       type: String,
       enum: ["active", "completed"],
@@ -83,5 +102,6 @@ const projectInterrogationSchema = new mongoose.Schema(
 );
 
 projectInterrogationSchema.index({ user: 1, createdAt: -1 });
+projectInterrogationSchema.index({ user: 1, resumeId: 1, projectTitle: 1 });
 
 module.exports = mongoose.model("ProjectInterrogation", projectInterrogationSchema);

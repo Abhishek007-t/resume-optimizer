@@ -112,3 +112,40 @@ test('stripLeakedNotes leaves normal replies untouched', () => {
     assert.equal(stripLeakedNotes(reply), reply);
     assert.equal(stripLeakedNotes(undefined), '');
 });
+
+// ---- Rounds: each new round on a project brings new topics ----
+const { TOPIC_POOL, TOPICS_PER_ROUND, DEFAULT_TOPIC_INDEXES, pickRoundTopicIndexes } = require('../services/interrogationGuide');
+
+test('the first round uses the original six topics', () => {
+    assert.deepEqual(pickRoundTopicIndexes([]), DEFAULT_TOPIC_INDEXES);
+});
+
+test('rounds 2 and 3 use topics never asked before, and all 18 are covered', () => {
+    const round1 = pickRoundTopicIndexes([]);
+    const round2 = pickRoundTopicIndexes([round1]);
+    const round3 = pickRoundTopicIndexes([round1, round2]);
+    assert.equal(round2.filter((i) => round1.includes(i)).length, 0);
+    assert.equal(round3.filter((i) => round1.includes(i) || round2.includes(i)).length, 0);
+    assert.equal(new Set([...round1, ...round2, ...round3]).size, TOPIC_POOL.length);
+});
+
+test('after every topic is used, the next round still has six distinct topics', () => {
+    const rounds = [];
+    for (let r = 0; r < 5; r++) {
+        const next = pickRoundTopicIndexes(rounds);
+        assert.equal(new Set(next).size, TOPICS_PER_ROUND);
+        rounds.push(next);
+    }
+});
+
+test('old sessions saved without topics count as round 1', () => {
+    assert.deepEqual(pickRoundTopicIndexes([undefined]), pickRoundTopicIndexes([DEFAULT_TOPIC_INDEXES]));
+});
+
+test('the guide and fallback follow the round\'s own topics', () => {
+    const round2 = pickRoundTopicIndexes([DEFAULT_TOPIC_INDEXES]);
+    const guide = buildInterviewerGuide(0, round2, 2);
+    assert.ok(guide.includes(TOPIC_POOL[round2[0]].topic));
+    assert.match(guide, /round 2/);
+    assert.equal(fallbackQuestion(2, round2), TOPIC_POOL[round2[1]].fallback);
+});

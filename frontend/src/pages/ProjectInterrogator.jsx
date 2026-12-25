@@ -10,7 +10,7 @@ import {
 import ScoreCircle from "../components/ScoreCircle";
 import MicButton from "../components/MicButton";
 import { useSpeechToText } from "../hooks/useSpeechToText";
-import { Search, Mic, ArrowLeft, ThumbsUp, Check, AlertTriangle, X, Circle } from "lucide-react";
+import { Search, Mic, ArrowLeft, ThumbsUp, Check, AlertTriangle, X, Circle, RefreshCw } from "lucide-react";
 
 function ProjectInterrogator() {
   const [resumes, setResumes] = useState([]);
@@ -94,6 +94,21 @@ function ProjectInterrogator() {
     }
   };
 
+  // Starts another round on the same project. The backend sees the earlier
+  // rounds and picks topics (and questions) that haven't been asked yet.
+  const handleNextRound = async () => {
+    if (!interrogation) return;
+    try {
+      setStarting(interrogation.projectTitle);
+      const data = await startInterrogation(interrogation.resumeId, interrogation.projectTitle);
+      setInterrogation(data.interrogation);
+    } catch (error) {
+      toast.error(error.response?.data?.message || "Couldn't start the next round");
+    } finally {
+      setStarting(null);
+    }
+  };
+
   const handleSend = async () => {
     if (!message.trim() || !interrogation) return;
     if (isListening) stopMic();
@@ -135,19 +150,20 @@ function ProjectInterrogator() {
   const visibleConversation = (interrogation?.conversation || []).filter((m) => !m.hidden);
   const isCompleted = interrogation?.status === "completed";
 
-  // Mirrors INTERROGATION_TOPICS / QUESTIONS_PER_TOPIC in backend/services/geminiService.js.
+  // Mirrors TOPICS_PER_ROUND / QUESTIONS_PER_TOPIC in backend/services/interrogationGuide.js.
   const TOTAL_TOPICS = 6;
   const QUESTIONS_PER_TOPIC = 2;
   const questionsAsked = visibleConversation.filter((m) => m.role !== "user").length;
   const allTopicsCovered = questionsAsked > TOTAL_TOPICS * QUESTIONS_PER_TOPIC;
   const currentTopic = Math.min(Math.floor((questionsAsked - 1) / QUESTIONS_PER_TOPIC) + 1, TOTAL_TOPICS);
+  const round = interrogation?.round || 1;
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 animate-fade-in">
       <div className="text-center mb-8">
         <h1 className="text-3xl sm:text-4xl font-bold text-text-primary">Project Interrogator</h1>
         <p className="text-text-secondary mt-2">
-          Practice explaining a project from your resume — an AI interviewer covers 6 topics, from the big picture to what you'd improve.
+          Practice explaining a project from your resume — an AI interviewer covers 6 topics per round, and each new round brings new topics.
         </p>
       </div>
 
@@ -233,6 +249,7 @@ function ProjectInterrogator() {
             <div>
               <h2 className="text-lg font-bold text-text-primary">{interrogation.projectTitle}</h2>
               <p className="text-xs text-text-secondary">
+                {`Round ${round} · `}
                 {isCompleted
                   ? "Session completed"
                   : allTopicsCovered
@@ -351,6 +368,25 @@ function ProjectInterrogator() {
                   </ul>
                 </div>
               )}
+
+              <div className="glass-card p-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+                <div className="text-center sm:text-left">
+                  <h3 className="text-lg font-bold text-text-primary">Want more practice on this project?</h3>
+                  <p className="text-text-secondary text-sm">Round {round + 1} covers new topics and won't repeat the questions you've already been asked.</p>
+                </div>
+                <button
+                  onClick={handleNextRound}
+                  disabled={starting !== null}
+                  className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-primary to-primary-hover text-white font-semibold btn-glow disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {starting !== null ? (
+                    <span className="flex items-center gap-2">
+                      <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin-slow"></span>
+                      Starting...
+                    </span>
+                  ) : <span className="flex items-center gap-2"><RefreshCw className="w-4 h-4" /> Next Round — New Topics</span>}
+                </button>
+              </div>
             </div>
           )}
         </div>

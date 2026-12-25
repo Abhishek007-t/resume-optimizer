@@ -1,5 +1,35 @@
 const Resume = require("../models/Resume");
 const ProjectInterrogation = require("../models/ProjectInterrogation");
+const { pickRoundTopicIndexes } = require("../services/interrogationGuide");
+
+// Earlier rounds' questions are sent with every turn, so cap how many.
+const MAX_PREVIOUS_QUESTIONS = 36;
+
+// Works out the next practice round for this project from its earlier
+// sessions: the round number, fresh topics, and the questions already asked.
+const planNextRound = async (userId, resumeId, projectTitle) => {
+  const earlier = await ProjectInterrogation.find({ user: userId, resumeId, projectTitle })
+    .select("round topicIndexes conversation")
+    .sort({ createdAt: 1 })
+    .lean();
+
+  const previousQuestions = earlier
+    .flatMap((s) => s.conversation.filter((m) => m.role === "model" && !m.hidden).map((m) => m.text))
+    .map((text) => text.replace(/\s+/g, " ").trim().slice(0, 300))
+    .slice(-MAX_PREVIOUS_QUESTIONS);
+
+  return {
+    number: earlier.reduce((max, s) => Math.max(max, s.round || 1), 0) + 1,
+    topicIndexes: pickRoundTopicIndexes(earlier.map((s) => s.topicIndexes)),
+    previousQuestions,
+  };
+};
+
+const roundOf = (interrogation) => ({
+  number: interrogation.round || 1,
+  topicIndexes: interrogation.topicIndexes,
+  previousQuestions: interrogation.previousQuestions || [],
+});
 const geminiService = require("../services/geminiService");
 
 const extractProjects = async (req, res) => {
@@ -80,14 +110,18 @@ const startInterrogation = async (req, res) => {
       });
     }
 
+    const round = await planNextRound(req.user.id, resume._id, project.title);
     const kickoffMessage = geminiService.buildKickoffMessage(project);
-    const firstQuestion = await geminiService.startInterrogation(project);
+    const firstQuestion = await geminiService.startInterrogation(project, round);
 
     const interrogation = await ProjectInterrogation.create({
       user: req.user.id,
       resumeId: resume._id,
       projectTitle: project.title,
       projectSnapshot: project,
+      round: round.number,
+      topicIndexes: round.topicIndexes,
+      previousQuestions: round.previousQuestions,
       conversation: [
         { role: "user", text: kickoffMessage, hidden: true },
         { role: "model", text: firstQuestion, hidden: false },
@@ -139,7 +173,7 @@ const reply = async (req, res) => {
     }
 
     const history = interrogation.conversation.map(({ role, text }) => ({ role, text }));
-    const aiReply = await geminiService.continueInterrogation(history, message);
+    const aiReply = await geminiService.continueInterrogation(history, message, roundOf(interrogation));
 
     interrogation.conversation.push({ role: "user", text: message });
     interrogation.conversation.push({ role: "model", text: aiReply });
@@ -233,7 +267,7 @@ const getInterrogation = async (req, res) => {
 const listInterrogations = async (req, res) => {
   try {
     const interrogations = await ProjectInterrogation.find({ user: req.user.id })
-      .select("resumeId projectTitle status depthScore weakClaims createdAt")
+      .select("resumeId projectTitle status depthScore weakClaims round createdAt")
       .sort({ createdAt: -1 });
 
     res.status(200).json({

@@ -483,8 +483,16 @@ Don't lecture or give long feedback; detailed feedback comes in the final report
 
 // The step changes every turn, so the system instruction is rebuilt per
 // request (each request already creates a fresh chat session).
-const buildInterrogationSystemInstruction = (questionsAsked) =>
-    `${INTERROGATION_SYSTEM_INSTRUCTION}\n\nCurrent step: ${buildInterviewerGuide(questionsAsked)}`;
+// `round` describes the session: which topics it covers (topicIndexes), which
+// round it is, and the questions asked in earlier rounds on this project, so
+// a new round doesn't repeat them.
+const buildInterrogationSystemInstruction = (questionsAsked, round = {}) => {
+    const earlier = (round.previousQuestions || []).filter(Boolean);
+    const avoid = earlier.length
+        ? `\n\nQuestions already asked in earlier rounds on this project. Do not repeat or rephrase any of them; ask about something new:\n${earlier.map((q) => `- ${q}`).join('\n')}`
+        : '';
+    return `${INTERROGATION_SYSTEM_INSTRUCTION}${avoid}\n\nCurrent step: ${buildInterviewerGuide(questionsAsked, round.topicIndexes, round.number)}`;
+};
 
 const buildKickoffMessage = (project) => `Project: ${project.title}
 Description: ${project.description}
@@ -497,8 +505,8 @@ Begin the interview now.`;
 // reminder (the extra AI call only happens then). If that also fails, a
 // ready-made question for the current topic is appended, so the interview
 // can never stall or end early.
-const generatePanelistReply = async ({ history, message, questionsAsked }) => {
-    const systemInstruction = buildInterrogationSystemInstruction(questionsAsked);
+const generatePanelistReply = async ({ history, message, questionsAsked, round }) => {
+    const systemInstruction = buildInterrogationSystemInstruction(questionsAsked, round);
 
     const ask = async (instruction) =>
         stripLeakedNotes(await sendChatTurn({ systemInstruction: instruction, temperature: 0.6, history, message }));
@@ -510,17 +518,18 @@ const generatePanelistReply = async ({ history, message, questionsAsked }) => {
     if (isUsableReply(retry, questionsAsked)) return retry;
 
     const reaction = endsInterview(reply) ? '' : `${reply} `;
-    return `${reaction}${fallbackQuestion(questionsAsked)}`.trim();
+    return `${reaction}${fallbackQuestion(questionsAsked, round && round.topicIndexes)}`.trim();
 };
 
-const startInterrogation = async (project) =>
-    generatePanelistReply({ history: [], message: buildKickoffMessage(project), questionsAsked: 0 });
+const startInterrogation = async (project, round) =>
+    generatePanelistReply({ history: [], message: buildKickoffMessage(project), questionsAsked: 0, round });
 
-const continueInterrogation = async (history, userMessage) =>
+const continueInterrogation = async (history, userMessage, round) =>
     generatePanelistReply({
         history,
         message: userMessage,
-        questionsAsked: history.filter((turn) => turn.role === 'model').length
+        questionsAsked: history.filter((turn) => turn.role === 'model').length,
+        round
     });
 
 const WEAK_CLAIMS_SCHEMA = {
